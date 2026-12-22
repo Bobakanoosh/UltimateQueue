@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+* Code style cleanup for OxideMod's code inspection. No changes in behavior.
+
 ## 1.1.0
 
 Updated for the current OxideMod plugin guidelines. Existing configuration, permissions and language files keep working.
