@@ -6,7 +6,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Ultimate Queue", "Bobakanoosh", "1.1.0")]
+    [Info("Ultimate Queue", "Bobakanoosh", "1.1.1")]
     [Description("Lets players skip the server queue, keep their spot after disconnecting, or be turned away when the queue is full.")]
     public class UltimateQueue : RustPlugin
     {
@@ -21,11 +21,11 @@ namespace Oxide.Plugins
 
         private const float CleanupIntervalSeconds = 60f;
 
-        private PluginConfig config;
+        private PluginConfig _config;
 
         // Player ID -> server uptime (in seconds) at which their held queue spot expires.
-        private readonly Dictionary<ulong, float> heldSpots = new Dictionary<ulong, float>();
-        private readonly List<ulong> expiredSpots = new List<ulong>();
+        private readonly Dictionary<ulong, float> _heldSpots = new();
+        private readonly List<ulong> _expiredSpots = new();
 
         #endregion
 
@@ -34,21 +34,21 @@ namespace Oxide.Plugins
         private void Init()
         {
             permission.RegisterPermission(PermissionFirstConnect, this);
-            RegisterPermissions(config.PermsAffectedByQueueCapacity);
-            RegisterPermissions(config.PermsGrantingHoldQueue);
-            RegisterPermissions(config.PermsGrantingSkipQueue);
+            RegisterPermissions(_config.PermsAffectedByQueueCapacity);
+            RegisterPermissions(_config.PermsGrantingHoldQueue);
+            RegisterPermissions(_config.PermsGrantingSkipQueue);
 
-            if (!config.EnableQueueCapacity)
+            if (!_config.EnableQueueCapacity)
             {
                 Unsubscribe(nameof(CanClientLogin));
             }
 
-            if (!config.EnableFirstConnectSkip)
+            if (!_config.EnableFirstConnectSkip)
             {
                 Unsubscribe(nameof(OnPlayerConnected));
             }
 
-            if (config.EnableHoldQueue)
+            if (_config.EnableHoldQueue)
             {
                 timer.Every(CleanupIntervalSeconds, RemoveExpiredSpots);
             }
@@ -60,24 +60,24 @@ namespace Oxide.Plugins
 
         private object CanBypassQueue(Connection connection)
         {
-            if (connection.authLevel >= config.IgnoreWithAuthLevel)
+            if (connection.authLevel >= _config.IgnoreWithAuthLevel)
             {
                 return true;
             }
 
             string userId = connection.userid.ToString();
 
-            if (config.EnableFirstConnectSkip && !permission.UserHasPermission(userId, PermissionFirstConnect))
+            if (_config.EnableFirstConnectSkip && !permission.UserHasPermission(userId, PermissionFirstConnect))
             {
                 return true;
             }
 
-            if (config.EnableHoldQueue && HasHeldSpot(connection.userid))
+            if (_config.EnableHoldQueue && HasHeldSpot(connection.userid))
             {
                 return true;
             }
 
-            if (config.EnableQueueSkip && UserHasAnyPermission(userId, config.PermsGrantingSkipQueue))
+            if (_config.EnableQueueSkip && UserHasAnyPermission(userId, _config.PermsGrantingSkipQueue))
             {
                 return true;
             }
@@ -89,19 +89,19 @@ namespace Oxide.Plugins
         // honoring a rejection made by another plugin through CanUserLogin.
         private object CanClientLogin(Connection connection)
         {
-            if (connection.authLevel >= config.IgnoreWithAuthLevel)
+            if (connection.authLevel >= _config.IgnoreWithAuthLevel)
             {
                 return null;
             }
 
-            if (ServerMgr.Instance.connectionQueue.Queued < config.QueueCapacity)
+            if (ServerMgr.Instance.connectionQueue.Queued < _config.QueueCapacity)
             {
                 return null;
             }
 
             string userId = connection.userid.ToString();
 
-            if (!UserHasAnyPermission(userId, config.PermsAffectedByQueueCapacity))
+            if (!UserHasAnyPermission(userId, _config.PermsAffectedByQueueCapacity))
             {
                 return null;
             }
@@ -118,12 +118,12 @@ namespace Oxide.Plugins
 
             permission.GrantUserPermission(player.UserIDString, PermissionFirstConnect, this);
 
-            if (config.EnableGlobalFirstJoinMessage)
+            if (_config.EnableGlobalFirstJoinMessage)
             {
                 AnnounceFirstJoin(player);
             }
 
-            if (config.EnablePersonalFirstJoinMessage)
+            if (_config.EnablePersonalFirstJoinMessage)
             {
                 PrintToChat(player, GetMessage(MessageKeys.FirstJoinMessage, player.UserIDString));
             }
@@ -131,9 +131,9 @@ namespace Oxide.Plugins
 
         private void OnPlayerDisconnected(BasePlayer player, string reason)
         {
-            if (UserHasAnyPermission(player.UserIDString, config.PermsGrantingHoldQueue))
+            if (UserHasAnyPermission(player.UserIDString, _config.PermsGrantingHoldQueue))
             {
-                heldSpots[player.userID] = Time.realtimeSinceStartup + config.HoldTimeMinutes * 60f;
+                _heldSpots[player.userID] = Time.realtimeSinceStartup + _config.HoldTimeMinutes * 60f;
             }
         }
 
@@ -168,28 +168,27 @@ namespace Oxide.Plugins
 
         private bool HasHeldSpot(ulong userId)
         {
-            float expiresAt;
-            return heldSpots.TryGetValue(userId, out expiresAt) && Time.realtimeSinceStartup < expiresAt;
+            return _heldSpots.TryGetValue(userId, out float expiresAt) && Time.realtimeSinceStartup < expiresAt;
         }
 
         private void RemoveExpiredSpots()
         {
             float now = Time.realtimeSinceStartup;
 
-            foreach (KeyValuePair<ulong, float> spot in heldSpots)
+            foreach (KeyValuePair<ulong, float> spot in _heldSpots)
             {
                 if (now >= spot.Value)
                 {
-                    expiredSpots.Add(spot.Key);
+                    _expiredSpots.Add(spot.Key);
                 }
             }
 
-            foreach (ulong userId in expiredSpots)
+            foreach (ulong userId in _expiredSpots)
             {
-                heldSpots.Remove(userId);
+                _heldSpots.Remove(userId);
             }
 
-            expiredSpots.Clear();
+            _expiredSpots.Clear();
         }
 
         private void AnnounceFirstJoin(BasePlayer newPlayer)
@@ -207,6 +206,8 @@ namespace Oxide.Plugins
 
         #region Configuration
 
+        // The fields are set when the configuration file is read.
+        // ReSharper disable FieldCanBeMadeReadOnly.Local
         private class PluginConfig
         {
             [JsonProperty("Auth Level required to skip queue no matter what (3 = none, 2 = admin, 1 = moderator)")]
@@ -219,7 +220,7 @@ namespace Oxide.Plugins
             public bool EnableQueueCapacity = false;
 
             [JsonProperty("If a player has one of the listed permissions, they are affected by queue capacity.", ObjectCreationHandling = ObjectCreationHandling.Replace)]
-            public List<string> PermsAffectedByQueueCapacity = new List<string> { PermissionDefault };
+            public List<string> PermsAffectedByQueueCapacity = new() { PermissionDefault };
 
             [JsonProperty("Queue capacity")]
             public int QueueCapacity = 50;
@@ -228,7 +229,7 @@ namespace Oxide.Plugins
             public bool EnableHoldQueue = true;
 
             [JsonProperty("If a player has one of the listed permissions, their queue spot is held on disconnect", ObjectCreationHandling = ObjectCreationHandling.Replace)]
-            public List<string> PermsGrantingHoldQueue = new List<string> { PermissionDefault, PermissionVip };
+            public List<string> PermsGrantingHoldQueue = new() { PermissionDefault, PermissionVip };
 
             [JsonProperty("Number of minutes to allow a user to reconnect without a queue")]
             public int HoldTimeMinutes = 5;
@@ -237,7 +238,7 @@ namespace Oxide.Plugins
             public bool EnableQueueSkip = true;
 
             [JsonProperty("If a player has one of the listed permissions, they will skip the queue", ObjectCreationHandling = ObjectCreationHandling.Replace)]
-            public List<string> PermsGrantingSkipQueue = new List<string> { PermissionVip };
+            public List<string> PermsGrantingSkipQueue = new() { PermissionVip };
 
             [JsonProperty("When a user joins for the first time, message the new user. Only works with first connect queue skip enabled")]
             public bool EnablePersonalFirstJoinMessage = true;
@@ -245,8 +246,9 @@ namespace Oxide.Plugins
             [JsonProperty("When a user joins for the first time, announce it to all users. Only works with first connect queue skip enabled")]
             public bool EnableGlobalFirstJoinMessage = true;
         }
+        // ReSharper restore FieldCanBeMadeReadOnly.Local
 
-        protected override void LoadDefaultConfig() => config = new PluginConfig();
+        protected override void LoadDefaultConfig() => _config = new PluginConfig();
 
         protected override void LoadConfig()
         {
@@ -254,9 +256,9 @@ namespace Oxide.Plugins
 
             try
             {
-                config = Config.ReadObject<PluginConfig>();
+                _config = Config.ReadObject<PluginConfig>();
 
-                if (config == null)
+                if (_config == null)
                 {
                     throw new JsonException("The file is empty.");
                 }
@@ -272,7 +274,7 @@ namespace Oxide.Plugins
             SaveConfig();
         }
 
-        protected override void SaveConfig() => Config.WriteObject(config);
+        protected override void SaveConfig() => Config.WriteObject(_config);
 
         #endregion
 
