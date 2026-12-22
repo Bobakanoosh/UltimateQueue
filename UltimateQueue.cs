@@ -1,119 +1,139 @@
-﻿using ConVar;
-using Network;
+﻿using Network;
 using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Ultimate Queue", "Bobakanoosh", "1.0.4")]
-    [Description("Adds a plethora of additional features to server queue for players with permission.")]
-    class UltimateQueue : RustPlugin
+    [Info("Ultimate Queue", "Bobakanoosh", "1.1.0")]
+    [Description("Lets players skip the server queue, keep their spot after disconnecting, or be turned away when the queue is full.")]
+    public class UltimateQueue : RustPlugin
     {
+        #region Fields
+
+        private const string PermissionPrefix = "ultimatequeue.";
+        private const string PermissionDefault = PermissionPrefix + "default";
+        private const string PermissionVip = PermissionPrefix + "vip";
+
+        // Granted after a player's first connection, so players WITHOUT it are treated as new.
+        private const string PermissionFirstConnect = PermissionPrefix + "firstconnect";
+
+        private const float CleanupIntervalSeconds = 60f;
+
         private PluginConfig config;
 
-        private const string FIRST_CONNECT = "ultimatequeue.firstconnect";
-        private Dictionary<ulong, int> userDisconnectionTimes = new Dictionary<ulong, int>(); 
+        // Player ID -> server uptime (in seconds) at which their held queue spot expires.
+        private readonly Dictionary<ulong, float> heldSpots = new Dictionary<ulong, float>();
+        private readonly List<ulong> expiredSpots = new List<ulong>();
 
-        private void Init()
-        {
-            LoadConfig();
-
-            timer.Every(60f, () => CheckDisconnections());
-        }
-
-        private void Loaded()
-        {
-            RegisterPermissions();
-        }
+        #endregion
 
         #region Hooks
 
-        private object CanBypassQueue(Connection connection)
+        private void Init()
         {
-            if (connection.authLevel >= config.ignoreWithAuthlevel)
+            permission.RegisterPermission(PermissionFirstConnect, this);
+            RegisterPermissions(config.PermsAffectedByQueueCapacity);
+            RegisterPermissions(config.PermsGrantingHoldQueue);
+            RegisterPermissions(config.PermsGrantingSkipQueue);
+
+            if (!config.EnableQueueCapacity)
             {
-                return true;
+                Unsubscribe(nameof(CanClientLogin));
             }
 
-            string userIdString = connection.userid.ToString();
-
-            if (config.enableFirstConnectSkip && !permission.UserHasPermission(userIdString, FIRST_CONNECT))
+            if (!config.EnableFirstConnectSkip)
             {
-                return true;
-
-            }
-            else if (config.enableHoldQueue && userDisconnectionTimes.ContainsKey(connection.userid))
-            {
-                 return true;
-
-            }
-            else if (config.enableQueueSkip && UserHasAnyPermission(userIdString, config.permsGrantingSkipQueue))
-            {
-                return true;
-
+                Unsubscribe(nameof(OnPlayerConnected));
             }
 
-            return null;
+            if (config.EnableHoldQueue)
+            {
+                timer.Every(CleanupIntervalSeconds, RemoveExpiredSpots);
+            }
+            else
+            {
+                Unsubscribe(nameof(OnPlayerDisconnected));
+            }
         }
 
-        private object CanClientLogin(Connection connection)
+        private object CanBypassQueue(Connection connection)
         {
-            if (connection.authLevel >= config.ignoreWithAuthlevel)
+            if (connection.authLevel >= config.IgnoreWithAuthLevel)
             {
                 return true;
             }
 
             string userId = connection.userid.ToString();
 
-            if (config.enableQueueCapacity)
+            if (config.EnableFirstConnectSkip && !permission.UserHasPermission(userId, PermissionFirstConnect))
             {
-                if (UserHasAnyPermission(userId, config.permsAffectedByQueueCapacity))
-                {
-                    if (Admin.ServerInfo().Queued >= config.queueCapacity) 
-                    {
-                        return lang.GetMessage("CapacityReached", this, userId);
-                    }
-                }
-
                 return true;
             }
 
-            return true;
+            if (config.EnableHoldQueue && HasHeldSpot(connection.userid))
+            {
+                return true;
+            }
+
+            if (config.EnableQueueSkip && UserHasAnyPermission(userId, config.PermsGrantingSkipQueue))
+            {
+                return true;
+            }
+
+            return null;
+        }
+
+        // Only a rejection is ever returned. Returning true would stop Oxide from
+        // honoring a rejection made by another plugin through CanUserLogin.
+        private object CanClientLogin(Connection connection)
+        {
+            if (connection.authLevel >= config.IgnoreWithAuthLevel)
+            {
+                return null;
+            }
+
+            if (ServerMgr.Instance.connectionQueue.Queued < config.QueueCapacity)
+            {
+                return null;
+            }
+
+            string userId = connection.userid.ToString();
+
+            if (!UserHasAnyPermission(userId, config.PermsAffectedByQueueCapacity))
+            {
+                return null;
+            }
+
+            return GetMessage(MessageKeys.CapacityReached, userId);
+        }
+
+        private void OnPlayerConnected(BasePlayer player)
+        {
+            if (permission.UserHasPermission(player.UserIDString, PermissionFirstConnect))
+            {
+                return;
+            }
+
+            permission.GrantUserPermission(player.UserIDString, PermissionFirstConnect, this);
+
+            if (config.EnableGlobalFirstJoinMessage)
+            {
+                AnnounceFirstJoin(player);
+            }
+
+            if (config.EnablePersonalFirstJoinMessage)
+            {
+                PrintToChat(player, GetMessage(MessageKeys.FirstJoinMessage, player.UserIDString));
+            }
         }
 
         private void OnPlayerDisconnected(BasePlayer player, string reason)
         {
-            if (config.enableHoldQueue)
+            if (UserHasAnyPermission(player.UserIDString, config.PermsGrantingHoldQueue))
             {
-                if (UserHasAnyPermission(player.UserIDString, config.permsGrantingHoldQueue))
-                {
-                    userDisconnectionTimes[player.userID] = Epoch.Current();
-                }
-            }
-        }
-        private void OnPlayerConnected(BasePlayer player)
-        {
-            if (config.enableFirstConnectSkip)
-            {
-                if (!permission.UserHasPermission(player.UserIDString, FIRST_CONNECT))
-                {
-                    Puts($"Granting {player.displayName} {FIRST_CONNECT}");
-                    permission.GrantUserPermission(player.UserIDString, FIRST_CONNECT, this);
-
-                    if (config.enableGlobalFirstJoinWelcomeMessage)
-                    {
-                        MessageAllExclude(player, string.Format(lang.GetMessage("FirstJoinMessageGlobal", this), player.displayName));
-                    }
-
-                    if (config.enablePersonalFirstJoinWelcomeMessage)
-                    {
-                        PrintToChat(player, string.Format(lang.GetMessage("FirstJoinMessage", this)));
-                    }
-
-                }
+                heldSpots[player.userID] = Time.realtimeSinceStartup + config.HoldTimeMinutes * 60f;
             }
         }
 
@@ -121,28 +141,23 @@ namespace Oxide.Plugins
 
         #region Helpers
 
-        public void RegisterPermissions()
+        private void RegisterPermissions(List<string> perms)
         {
-            permission.RegisterPermission(FIRST_CONNECT, this);
-
-            config.permsAffectedByQueueCapacity.ForEach(perm => TryRegister(perm));
-            config.permsGrantingHoldQueue.ForEach(perm => TryRegister(perm));
-            config.permsGrantingSkipQueue.ForEach(perm => TryRegister(perm));
-        }
-
-        private void TryRegister(string perm)
-        {
-            if (perm.StartsWith(Name.ToLower()) && !permission.PermissionExists(perm, this))
+            foreach (string perm in perms)
             {
-                permission.RegisterPermission(perm, this);
+                // Permissions belonging to other plugins are registered by those plugins.
+                if (perm.StartsWith(PermissionPrefix, StringComparison.OrdinalIgnoreCase) && !permission.PermissionExists(perm, this))
+                {
+                    permission.RegisterPermission(perm, this);
+                }
             }
         }
 
-        private bool UserHasAnyPermission(string userid, List<string> perms)
+        private bool UserHasAnyPermission(string userId, List<string> perms)
         {
-            foreach(string perm in perms)
+            foreach (string perm in perms)
             {
-                if (permission.UserHasPermission(userid, perm))
+                if (permission.UserHasPermission(userId, perm))
                 {
                     return true;
                 }
@@ -151,151 +166,137 @@ namespace Oxide.Plugins
             return false;
         }
 
-        private void CheckDisconnections()
+        private bool HasHeldSpot(ulong userId)
         {
-            int current = Epoch.Current();
-            int holdTimeSeconds = config.holdTime * 60;
-
-            foreach(KeyValuePair<ulong, int> pair in userDisconnectionTimes.ToArray())
-            {
-                if (Epoch.SecondsElapsed(current, pair.Value) >= holdTimeSeconds)
-                {
-                    userDisconnectionTimes.Remove(pair.Key);
-                }
-            }
+            float expiresAt;
+            return heldSpots.TryGetValue(userId, out expiresAt) && Time.realtimeSinceStartup < expiresAt;
         }
 
-        private void MessageAllExclude(BasePlayer exclude, string message, params object[] args)
+        private void RemoveExpiredSpots()
+        {
+            float now = Time.realtimeSinceStartup;
+
+            foreach (KeyValuePair<ulong, float> spot in heldSpots)
+            {
+                if (now >= spot.Value)
+                {
+                    expiredSpots.Add(spot.Key);
+                }
+            }
+
+            foreach (ulong userId in expiredSpots)
+            {
+                heldSpots.Remove(userId);
+            }
+
+            expiredSpots.Clear();
+        }
+
+        private void AnnounceFirstJoin(BasePlayer newPlayer)
         {
             foreach (BasePlayer player in BasePlayer.activePlayerList)
             {
-                if (player.userID != exclude.userID)
+                if (player != newPlayer)
                 {
-                    PrintToChat(player, message, args);
+                    PrintToChat(player, GetMessage(MessageKeys.FirstJoinMessageGlobal, player.UserIDString), newPlayer.displayName);
                 }
             }
         }
 
         #endregion
 
-        #region Config
+        #region Configuration
+
+        private class PluginConfig
+        {
+            [JsonProperty("Auth Level required to skip queue no matter what (3 = none, 2 = admin, 1 = moderator)")]
+            public int IgnoreWithAuthLevel = 1;
+
+            [JsonProperty("Enable first connect skip queue?")]
+            public bool EnableFirstConnectSkip = true;
+
+            [JsonProperty("Enable Queue Capacity?")]
+            public bool EnableQueueCapacity = false;
+
+            [JsonProperty("If a player has one of the listed permissions, they are affected by queue capacity.", ObjectCreationHandling = ObjectCreationHandling.Replace)]
+            public List<string> PermsAffectedByQueueCapacity = new List<string> { PermissionDefault };
+
+            [JsonProperty("Queue capacity")]
+            public int QueueCapacity = 50;
+
+            [JsonProperty("Enable Queue Holding?")]
+            public bool EnableHoldQueue = true;
+
+            [JsonProperty("If a player has one of the listed permissions, their queue spot is held on disconnect", ObjectCreationHandling = ObjectCreationHandling.Replace)]
+            public List<string> PermsGrantingHoldQueue = new List<string> { PermissionDefault, PermissionVip };
+
+            [JsonProperty("Number of minutes to allow a user to reconnect without a queue")]
+            public int HoldTimeMinutes = 5;
+
+            [JsonProperty("Enable Queue Skipping?")]
+            public bool EnableQueueSkip = true;
+
+            [JsonProperty("If a player has one of the listed permissions, they will skip the queue", ObjectCreationHandling = ObjectCreationHandling.Replace)]
+            public List<string> PermsGrantingSkipQueue = new List<string> { PermissionVip };
+
+            [JsonProperty("When a user joins for the first time, message the new user. Only works with first connect queue skip enabled")]
+            public bool EnablePersonalFirstJoinMessage = true;
+
+            [JsonProperty("When a user joins for the first time, announce it to all users. Only works with first connect queue skip enabled")]
+            public bool EnableGlobalFirstJoinMessage = true;
+        }
+
+        protected override void LoadDefaultConfig() => config = new PluginConfig();
 
         protected override void LoadConfig()
         {
             base.LoadConfig();
-            config = Config.ReadObject<PluginConfig>();
+
+            try
+            {
+                config = Config.ReadObject<PluginConfig>();
+
+                if (config == null)
+                {
+                    throw new JsonException("The file is empty.");
+                }
+            }
+            catch (JsonException ex)
+            {
+                // Don't save here, so the owner's file is left intact for them to fix.
+                PrintError($"The configuration file is invalid, using the default configuration instead. {ex.Message}");
+                LoadDefaultConfig();
+                return;
+            }
+
             SaveConfig();
         }
 
         protected override void SaveConfig() => Config.WriteObject(config);
 
-        protected override void LoadDefaultConfig()
-        {
-            config = new PluginConfig
-            {
-                ignoreWithAuthlevel = 1,
-                enableFirstConnectSkip = true,
-                enableQueueCapacity = false,
-                permsAffectedByQueueCapacity = new List<string> { "ultimatequeue.default" },
-                queueCapacity = 50,
-                enableHoldQueue = true,
-                permsGrantingHoldQueue = new List<string> { "ultimatequeue.default", "ultimatequeue.vip" },
-                holdTime = 5,
-                enableQueueSkip = true,
-                permsGrantingSkipQueue = new List<string> { "ultimatequeue.vip" },
-                enablePersonalFirstJoinWelcomeMessage = true,
-                enableGlobalFirstJoinWelcomeMessage = true,
-            };
-
-            SaveConfig();
-        }
-
-        private class PluginConfig
-        {
-            [JsonProperty("Auth Level required to skip queue no matter what (3 = none, 2 = admin, 1 = moderator)")]
-            public int ignoreWithAuthlevel;
-
-            [JsonProperty("Enable first connect skip queue?")]
-            public bool enableFirstConnectSkip;
-
-            [JsonProperty("Enable Queue Capacity?")]
-            public bool enableQueueCapacity;
-
-            [JsonProperty("If a player has one of the listed permissions, they are affected by queue capacity.")]
-            public List<string> permsAffectedByQueueCapacity;
-
-            [JsonProperty("Queue capacity")]
-            public int queueCapacity;
-
-            [JsonProperty("Enable Queue Holding?")]
-            public bool enableHoldQueue;
-
-            [JsonProperty("If a player has one of the listed permissions, their queue spot is held on disconnect")]
-            public List<string> permsGrantingHoldQueue;
-
-            [JsonProperty("Number of minutes to allow a user to reconnect without a queue")]
-            public int holdTime;
-
-            [JsonProperty("Enable Queue Skipping?")]
-            public bool enableQueueSkip;
-
-            [JsonProperty("If a player has one of the listed permissions, they will skip the queue")]
-            public List<string> permsGrantingSkipQueue;
-
-            [JsonProperty("When a user joins for the first time, message the new user. Only works with first connect queue skip enabled")]
-            public bool enablePersonalFirstJoinWelcomeMessage;
-
-            [JsonProperty("When a user joins for the first time, announce it to all users. Only works with first connect queue skip enabled")]
-            public bool enableGlobalFirstJoinWelcomeMessage;
-
-        }
-
-        #endregion Config
+        #endregion
 
         #region Localization
+
+        private static class MessageKeys
+        {
+            public const string CapacityReached = "CapacityReached";
+            public const string FirstJoinMessage = "FirstJoinMessage";
+            public const string FirstJoinMessageGlobal = "FirstJoinMessageGlobal";
+        }
 
         protected override void LoadDefaultMessages()
         {
             lang.RegisterMessages(new Dictionary<string, string>
             {
-                ["CapacityReached"] = "The server's queue is full.",
-                ["FirstJoinMessage"] = "Welcome to the server!",
-                ["FirstJoinMessageGlobal"] = "Welcome {0} to the server!"
+                [MessageKeys.CapacityReached] = "The server's queue is full.",
+                [MessageKeys.FirstJoinMessage] = "Welcome to the server!",
+                [MessageKeys.FirstJoinMessageGlobal] = "Welcome {0} to the server!"
             }, this);
         }
 
-        #endregion
-
-        #region Classes
-
-        public static class Epoch
-        {
-            public static int Current()
-            {
-                DateTime epochStart = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-                int currentEpochTime = (int)(DateTime.UtcNow - epochStart).TotalSeconds;
-
-                return currentEpochTime;
-            }
-
-            public static int SecondsElapsed(int t1)
-            {
-                int difference = Current() - t1;
-
-                return Mathf.Abs(difference);
-            }
-
-            public static int SecondsElapsed(int t1, int t2)
-            {
-                int difference = t1 - t2;
-
-                return Mathf.Abs(difference);
-            }
-
-        }
+        private string GetMessage(string key, string userId) => lang.GetMessage(key, this, userId);
 
         #endregion
-
     }
-
 }
