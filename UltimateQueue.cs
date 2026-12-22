@@ -146,7 +146,7 @@ namespace Oxide.Plugins
             foreach (string perm in perms)
             {
                 // Permissions belonging to other plugins are registered by those plugins.
-                if (perm.StartsWith(PermissionPrefix, StringComparison.OrdinalIgnoreCase) && !permission.PermissionExists(perm, this))
+                if (perm.StartsWith(Name, StringComparison.OrdinalIgnoreCase) && !permission.PermissionExists(perm, this))
                 {
                     permission.RegisterPermission(perm, this);
                 }

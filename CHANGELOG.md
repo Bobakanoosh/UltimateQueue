@@ -8,7 +8,7 @@ Updated for the current OxideMod plugin guidelines. Existing configuration, perm
 
 * Login rejections from other plugins using `CanUserLogin` were ignored while this plugin was loaded.
 * Held spots could last up to a minute longer than configured.
-* The first join announcement always used the server's default language instead of each player's own.
+* The first join welcome message and announcement always used the server's default language instead of each player's own.
 * An invalid configuration file stopped the plugin from loading. Defaults are now used and the file is left untouched.
 * The documented default for the auth level option didn't match the actual default (`1`).
 
